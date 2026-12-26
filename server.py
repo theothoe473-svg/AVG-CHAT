@@ -1,4 +1,4 @@
-"""AVG Chat server — v2.4 Neon backups."""
+"""AVG Chat server — v2.4 WebSocket Fix."""
 
 import hashlib
 import hmac
@@ -6,26 +6,27 @@ import json
 import os
 import queue
 import secrets
-import select
-import socketserver
-import ssl
 import threading
 import time
 from pathlib import Path
 
 import psycopg
 from psycopg.types.json import Jsonb
-
-import secure
+from websockets.sync.server import serve
+from websockets.exceptions import ConnectionClosed
 
 FOLDER = Path(__file__).resolve().parent
 DATA = FOLDER / "avg_chat_data2.json"
-CERT = FOLDER / "server_cert.pem"
-KEY = FOLDER / "server_key.pem"
 
 MAX_LINE = 8_000_000
+BACKUP_INTERVAL = 180
+BACKUP_KEEP = 20
+
 lock = threading.RLock()
 calls = {}
+stop_backups = threading.Event()
+
+DATABASE_URL = os.environ["DATABASE_URL"]
 
 state = {
     "users": {},
@@ -37,14 +38,6 @@ state = {
     "messages": {},
     "images": {}
 }
-
-# NEON CLOUD DATABASE
-DATABASE_URL = os.environ["DATABASE_URL"]
-
-# BACKUP SETTINGS
-BACKUP_INTERVAL = 180
-BACKUP_KEEP = 20
-stop_backups = threading.Event()
 
 
 def load_state():
@@ -320,7 +313,8 @@ def handle(request):
                 "friends": friends.get(me, []),
                 "requests": requests.get(me, []),
                 "people": {
-                    i: public(i) for i in people
+                    i: public(i)
+                    for i in people
                 },
                 "calls": {
                     i: list(calls[i])
@@ -535,143 +529,113 @@ def handle(request):
         return {}
 
 
-class Handler(socketserver.BaseRequestHandler):
+def call_handler(ws, request):
+    with lock:
+        me = state["sessions"].get(request.get("token"))
+        chat_id = request.get("chat")
+        chat = state["chats"].get(chat_id)
 
-    def handle(self):
-        try:
-            self.request.settimeout(15)
-
-            conn = self.server.tls.wrap_socket(
-                self.request,
-                server_side=True
-            )
-
-            conn.settimeout(None)
-
-            with conn, conn.makefile("rb") as reader:
-                while True:
-                    line = reader.readline(MAX_LINE)
-
-                    if not line.endswith(b"\n"):
-                        return
-
-                    request = json.loads(line)
-
-                    if request.get("op") == "call":
-                        self.call(conn, request)
-                        return
-
-                    try:
-                        reply = handle(request)
-                    except Refused as error:
-                        reply = {"error": str(error)}
-
-                    reply["op"] = request.get("op")
-
-                    conn.sendall(
-                        json.dumps(reply).encode() + b"\n"
-                    )
-
-        except (
-            OSError,
-            ValueError,
-            AttributeError,
-            KeyError,
-            TypeError
+        if not (
+            me
+            and chat
+            and chat["kind"] != "channel"
+            and me in chat["members"]
         ):
+            ws.send(json.dumps({"error": "Call not allowed."}))
             return
 
-    def call(self, conn, request):
+        room = calls.setdefault(chat_id, {})
+        outgoing = room[me] = queue.Queue(maxsize=50)
+
+    try:
+        ws.send(json.dumps({"ok": True}))
+
+        while room.get(me) is outgoing:
+            while not outgoing.empty():
+                ws.send(outgoing.get())
+
+            try:
+                data = ws.recv(timeout=0.05)
+            except TimeoutError:
+                continue
+
+            packet = json.loads(data)
+
+            frame = json.dumps({
+                "user": me,
+                "packet": packet
+            })
+
+            with lock:
+                for user, other in room.items():
+                    if user != me and not other.full():
+                        other.put_nowait(frame)
+
+    except ConnectionClosed:
+        pass
+
+    finally:
         with lock:
-            me = state["sessions"].get(request.get("token"))
-            chat = state["chats"].get(request.get("chat"))
+            if room.get(me) is outgoing:
+                del room[me]
 
-            if not (
-                me
-                and chat
-                and chat["kind"] != "channel"
-                and me in chat["members"]
-            ):
-                return
+            if not room:
+                calls.pop(chat_id, None)
 
-            room = calls.setdefault(request["chat"], {})
-            outgoing = room[me] = queue.Queue(maxsize=50)
 
-        buffer = bytearray()
+def websocket_handler(ws):
+    try:
+        for message in ws:
+            request = None
 
-        try:
-            conn.settimeout(10)
-            conn.sendall(b'{"ok": true}\n')
+            try:
+                request = json.loads(message)
 
-            while room.get(me) is outgoing:
-                while not outgoing.empty():
-                    conn.sendall(outgoing.get())
-
-                if not (
-                    conn.pending()
-                    or select.select([conn], [], [], 0.01)[0]
-                ):
+                if not isinstance(request, dict):
+                    ws.send(json.dumps({
+                        "error": "Invalid request."
+                    }))
                     continue
 
-                data = conn.recv(65536)
+                if request.get("op") == "call":
+                    call_handler(ws, request)
+                    return
 
-                if not data:
-                    break
+                try:
+                    reply = handle(request)
+                except Refused as error:
+                    reply = {"error": str(error)}
 
-                buffer += data
+                reply["op"] = request.get("op")
+                ws.send(json.dumps(reply))
 
-                if len(buffer) > 200_000:
-                    break
+            except ConnectionClosed:
+                return
 
-                while b"\n" in buffer:
-                    line, _, rest = buffer.partition(b"\n")
-                    buffer = bytearray(rest)
+            except Exception as exc:
+                print(
+                    "AVG Chat request error:",
+                    type(exc).__name__,
+                    flush=True
+                )
 
-                    frame = json.dumps({
-                        "user": me,
-                        "packet": json.loads(line)
-                    }).encode()
+                ws.send(json.dumps({
+                    "op": (
+                        request.get("op")
+                        if isinstance(request, dict)
+                        else None
+                    ),
+                    "error": "Server request failed."
+                }))
 
-                    with lock:
-                        others = [
-                            q
-                            for u, q in room.items()
-                            if u != me
-                        ]
-
-                        for other in others:
-                            if not other.full():
-                                other.put(frame + b"\n")
-
-        finally:
-            with lock:
-                if room.get(me) is outgoing:
-                    del room[me]
-
-
-class Server(socketserver.ThreadingTCPServer):
-
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(self, address=("0.0.0.0", 7878)):
-        secure.make_certificate(CERT, KEY)
-
-        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.tls.load_cert_chain(CERT, KEY)
-
-        self.fingerprint = hashlib.sha256(
-            ssl.PEM_cert_to_DER_cert(CERT.read_text())
-        ).hexdigest()
-
-        super().__init__(address, Handler)
+    except ConnectionClosed:
+        pass
 
 
 # SERVER STARTUP
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "7878"))
 
-    # Start automatic cloud backups every 3 minutes
     backup_thread = threading.Thread(
         target=backup_loop,
         daemon=True,
@@ -680,12 +644,20 @@ if __name__ == "__main__":
     backup_thread.start()
 
     try:
-        with Server(("0.0.0.0", port)) as server:
+        with serve(
+            websocket_handler,
+            "0.0.0.0",
+            port,
+            max_size=MAX_LINE,
+            ping_interval=20,
+            ping_timeout=30
+        ) as server:
             print(
-                f"AVG Chat v2.4 running on port {port}",
+                f"AVG Chat v2.4 WebSocket running on port {port}",
                 flush=True
             )
             server.serve_forever()
+
     finally:
         stop_backups.set()
         backup_thread.join(timeout=5)
