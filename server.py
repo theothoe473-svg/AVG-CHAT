@@ -1,3 +1,5 @@
+"""AVG Chat Server v2.8 — Render HTTP + WebSocket."""
+
 import asyncio
 import json
 import os
@@ -7,14 +9,20 @@ import hmac
 import time
 import uuid
 import traceback
+
 from pathlib import Path
+from http import HTTPStatus
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-VERSION = "2.7"
+
+VERSION = "2.8"
 PORT = int(os.environ.get("PORT", "10000"))
-DATA_FILE = Path(os.environ.get("DATA_FILE", "avg_chat_data2.json"))
+
+DATA_FILE = Path(
+    os.environ.get("DATA_FILE", "avg_chat_data2.json")
+)
 
 DEFAULT_DATA = {
     "users": {},
@@ -32,6 +40,10 @@ call_connections = {}
 data_lock = asyncio.Lock()
 
 
+# ============================================================
+# DATABASE
+# ============================================================
+
 def uid():
     return uuid.uuid4().hex
 
@@ -40,6 +52,9 @@ def load_data():
     if DATA_FILE.exists():
         with DATA_FILE.open("r", encoding="utf-8") as f:
             result = json.load(f)
+
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid database format.")
     else:
         result = {}
 
@@ -54,6 +69,7 @@ data = load_data()
 
 def save_data():
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+
     temporary = DATA_FILE.with_suffix(".tmp")
 
     with temporary.open("w", encoding="utf-8") as f:
@@ -61,6 +77,10 @@ def save_data():
 
     temporary.replace(DATA_FILE)
 
+
+# ============================================================
+# ACCOUNT FUNCTIONS
+# ============================================================
 
 def password_hash(password, salt=None):
     salt = salt or secrets.token_hex(16)
@@ -80,7 +100,7 @@ def verify_password(password, stored):
         salt, digest = stored.split(":", 1)
         calculated = password_hash(password, salt)
         return hmac.compare_digest(calculated, stored)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         return False
 
 
@@ -93,7 +113,9 @@ def public_user(user_id):
     return {
         "id": user_id,
         "username": user["username"],
-        "display_name": user.get("display_name", user["username"]),
+        "display_name": user.get(
+            "display_name", user["username"]
+        ),
         "avatar": user.get("avatar"),
         "banner": user.get("banner"),
         "tag": user.get("tag", ""),
@@ -118,6 +140,10 @@ def find_user(value):
 
 def session_user(packet):
     token = packet.get("token", "")
+
+    if not isinstance(token, str):
+        return None
+
     return data["sessions"].get(token)
 
 
@@ -128,7 +154,11 @@ def new_session(user_id):
 
 
 def success(**kwargs):
-    return {"ok": True, "success": True, **kwargs}
+    return {
+        "ok": True,
+        "success": True,
+        **kwargs
+    }
 
 
 def failure(message):
@@ -139,6 +169,10 @@ def failure(message):
         "message": message
     }
 
+
+# ============================================================
+# CHAT FUNCTIONS
+# ============================================================
 
 def make_chat(kind, members, name=""):
     chat_id = uid()
@@ -152,6 +186,7 @@ def make_chat(kind, members, name=""):
     }
 
     data["messages"][chat_id] = []
+
     return chat_id
 
 
@@ -190,7 +225,8 @@ def snapshot(user_id):
 
     requests = [
         request for request in data["requests"]
-        if request["from"] == user_id or request["to"] == user_id
+        if request["from"] == user_id
+        or request["to"] == user_id
     ]
 
     messages = {
@@ -213,8 +249,16 @@ def snapshot(user_id):
     }
 
 
+# ============================================================
+# PACKET HANDLER
+# ============================================================
+
 def handle_packet(packet):
     op = str(packet.get("op", "")).lower()
+
+    # --------------------------------------------------------
+    # REGISTER
+    # --------------------------------------------------------
 
     if op == "register":
         username = str(packet.get("username", "")).strip()
@@ -239,6 +283,7 @@ def handle_packet(packet):
         }
 
         data["friends"][user_id] = []
+
         token = new_session(user_id)
         save_data()
 
@@ -246,8 +291,12 @@ def handle_packet(packet):
             token=token,
             user=public_user(user_id),
             user_id=user_id,
-            **{"state": snapshot(user_id)}
+            state=snapshot(user_id)
         )
+
+    # --------------------------------------------------------
+    # LOGIN
+    # --------------------------------------------------------
 
     if op == "login":
         user_id = find_user(packet.get("username"))
@@ -258,7 +307,9 @@ def handle_packet(packet):
 
         user = data["users"][user_id]
 
-        if not verify_password(password, user.get("password", "")):
+        if not verify_password(
+            password, user.get("password", "")
+        ):
             return failure("Invalid username or password.")
 
         token = new_session(user_id)
@@ -270,6 +321,10 @@ def handle_packet(packet):
             user=public_user(user_id),
             state=snapshot(user_id)
         )
+
+    # --------------------------------------------------------
+    # AUTHENTICATION
+    # --------------------------------------------------------
 
     user_id = session_user(packet)
 
@@ -282,6 +337,10 @@ def handle_packet(packet):
             state=snapshot(user_id)
         )
 
+    # --------------------------------------------------------
+    # PROFILE
+    # --------------------------------------------------------
+
     if op == "profile":
         target = find_user(packet.get("user_id", user_id))
 
@@ -289,6 +348,21 @@ def handle_packet(packet):
             return failure("User not found.")
 
         return success(user=public_user(target))
+
+    if op == "update_profile":
+        user = data["users"][user_id]
+
+        for field in ("display_name", "tag", "color", "bio"):
+            if field in packet:
+                user[field] = str(packet[field])[:200]
+
+        save_data()
+
+        return success(user=public_user(user_id))
+
+    # --------------------------------------------------------
+    # FRIEND REQUESTS
+    # --------------------------------------------------------
 
     if op in ("friend", "friend_request"):
         target = find_user(
@@ -318,6 +392,7 @@ def handle_packet(packet):
         })
 
         save_data()
+
         return success(state=snapshot(user_id))
 
     if op == "answer":
@@ -327,7 +402,8 @@ def handle_packet(packet):
         request = next(
             (
                 r for r in data["requests"]
-                if r["id"] == request_id and r["to"] == user_id
+                if r["id"] == request_id
+                and r["to"] == user_id
             ),
             None
         )
@@ -340,6 +416,7 @@ def handle_packet(packet):
 
             for a, b in ((user_id, other), (other, user_id)):
                 friends = data["friends"].setdefault(a, [])
+
                 if b not in friends:
                     friends.append(b)
 
@@ -347,13 +424,19 @@ def handle_packet(packet):
 
         data["requests"].remove(request)
         save_data()
+
         return success(state=snapshot(user_id))
+
+    # --------------------------------------------------------
+    # GROUP CHAT
+    # --------------------------------------------------------
 
     if op == "new_group":
         members = [user_id]
 
         for value in packet.get("members", []):
             target = find_user(value)
+
             if target and target in data["friends"].get(user_id, []):
                 members.append(target)
 
@@ -364,12 +447,45 @@ def handle_packet(packet):
         )
 
         data["chats"][chat_id]["owner"] = user_id
+
         save_data()
 
-        return success(chat_id=chat_id, state=snapshot(user_id))
+        return success(
+            chat_id=chat_id,
+            state=snapshot(user_id)
+        )
+
+    if op == "add_to_group":
+        chat_id = packet.get("chat_id") or packet.get("chat")
+        chat = data["chats"].get(chat_id)
+
+        target = find_user(
+            packet.get("target") or packet.get("username")
+        )
+
+        if not chat or chat.get("type") != "group":
+            return failure("Group not found.")
+
+        if chat.get("owner") != user_id:
+            return failure("Only the group owner can add members.")
+
+        if not target or target not in data["friends"].get(user_id, []):
+            return failure("User must be your friend.")
+
+        if target not in chat["members"]:
+            chat["members"].append(target)
+
+        save_data()
+
+        return success(state=snapshot(user_id))
+
+    # --------------------------------------------------------
+    # SERVERS
+    # --------------------------------------------------------
 
     if op == "new_server":
         name = str(packet.get("name", "New Server")).strip()[:80]
+
         server_id = uid()
         invite = secrets.token_urlsafe(12)
 
@@ -422,10 +538,17 @@ def handle_packet(packet):
         })
 
         save_data()
-        return success(chat_id=chat_id, state=snapshot(user_id))
+
+        return success(
+            chat_id=chat_id,
+            state=snapshot(user_id)
+        )
 
     if op == "invite":
         invite = packet.get("invite") or packet.get("code")
+
+        if not invite:
+            return failure("Invalid server invite.")
 
         server = next(
             (
@@ -443,6 +566,7 @@ def handle_packet(packet):
 
         for channel in server["channels"]:
             chat = data["chats"].get(channel["id"])
+
             if chat and user_id not in chat["members"]:
                 chat["members"].append(user_id)
 
@@ -453,25 +577,9 @@ def handle_packet(packet):
             state=snapshot(user_id)
         )
 
-    if op == "add_to_group":
-        chat_id = packet.get("chat_id") or packet.get("chat")
-        chat = data["chats"].get(chat_id)
-        target = find_user(packet.get("target") or packet.get("username"))
-
-        if not chat or chat.get("type") != "group":
-            return failure("Group not found.")
-
-        if chat.get("owner") != user_id:
-            return failure("Only the group owner can add members.")
-
-        if not target or target not in data["friends"].get(user_id, []):
-            return failure("User must be your friend.")
-
-        if target not in chat["members"]:
-            chat["members"].append(target)
-
-        save_data()
-        return success(state=snapshot(user_id))
+    # --------------------------------------------------------
+    # MESSAGES
+    # --------------------------------------------------------
 
     if op == "send":
         chat_id = packet.get("chat_id") or packet.get("chat")
@@ -499,6 +607,10 @@ def handle_packet(packet):
         save_data()
 
         return success(message=message)
+
+    # --------------------------------------------------------
+    # PROFILE IMAGES
+    # --------------------------------------------------------
 
     if op == "set_image":
         image_type = packet.get("type", "avatar")
@@ -531,15 +643,9 @@ def handle_packet(packet):
             data=data["users"][target].get(image_type)
         )
 
-    if op == "update_profile":
-        user = data["users"][user_id]
-
-        for field in ("display_name", "tag", "color", "bio"):
-            if field in packet:
-                user[field] = str(packet[field])[:200]
-
-        save_data()
-        return success(user=public_user(user_id))
+    # --------------------------------------------------------
+    # LOGOUT
+    # --------------------------------------------------------
 
     if op == "logout":
         data["sessions"].pop(packet.get("token"), None)
@@ -548,6 +654,10 @@ def handle_packet(packet):
 
     return failure("Unknown operation: " + op)
 
+
+# ============================================================
+# CALL RELAY
+# ============================================================
 
 async def call_relay(ws, user_id, chat_id):
     if not can_access_chat(user_id, chat_id):
@@ -578,6 +688,10 @@ async def call_relay(ws, user_id, chat_id):
             call_connections.pop(chat_id, None)
 
 
+# ============================================================
+# WEBSOCKET CONNECTION HANDLER
+# ============================================================
+
 async def client_handler(ws):
     connected_user = None
 
@@ -587,7 +701,9 @@ async def client_handler(ws):
                 packet = json.loads(raw)
 
                 if not isinstance(packet, dict):
-                    await ws.send(json.dumps(failure("Invalid packet.")))
+                    await ws.send(json.dumps(
+                        failure("Invalid packet.")
+                    ))
                     continue
 
                 op = str(packet.get("op", "")).lower()
@@ -601,7 +717,10 @@ async def client_handler(ws):
                         ))
                         continue
 
-                    chat_id = packet.get("chat_id") or packet.get("chat")
+                    chat_id = (
+                        packet.get("chat_id")
+                        or packet.get("chat")
+                    )
 
                     await call_relay(ws, user_id, chat_id)
                     break
@@ -612,8 +731,16 @@ async def client_handler(ws):
                 if response.get("ok") and op in (
                     "register", "login", "resume"
                 ):
+                    if connected_user:
+                        old = connections.get(connected_user, set())
+                        old.discard(ws)
+
+                        if not old:
+                            connections.pop(connected_user, None)
+
                     connected_user = session_user({
-                        "token": response.get("token") or packet.get("token")
+                        "token": response.get("token")
+                        or packet.get("token")
                     })
 
                     if connected_user:
@@ -624,10 +751,16 @@ async def client_handler(ws):
                 await ws.send(json.dumps(response))
 
             except json.JSONDecodeError:
-                await ws.send(json.dumps(failure("Invalid JSON.")))
+                await ws.send(json.dumps(
+                    failure("Invalid JSON.")
+                ))
+
+            except ConnectionClosed:
+                break
 
             except Exception:
                 traceback.print_exc()
+
                 await ws.send(json.dumps(
                     failure("Internal server error.")
                 ))
@@ -644,18 +777,49 @@ async def client_handler(ws):
                 connections.pop(connected_user, None)
 
 
+# ============================================================
+# HTTP HEALTH CHECKS
+# ============================================================
+
+def http_health_check(connection, request):
+    path = request.path.split("?")[0]
+
+    # Allow WebSocket upgrades even when connecting to "/".
+    upgrade = request.headers.get("Upgrade", "").lower()
+
+    if upgrade == "websocket":
+        return None
+
+    if path in ("/", "/health"):
+        return connection.respond(
+            HTTPStatus.OK,
+            f"AVG Chat Server v{VERSION} is running.\n"
+        )
+
+    return connection.respond(
+        HTTPStatus.NOT_FOUND,
+        "Not found.\n"
+    )
+
+
+# ============================================================
+# START SERVER
+# ============================================================
+
 async def main():
-    print(f"AVG Chat Server v{VERSION}")
-    print(f"Listening on 0.0.0.0:{PORT}")
+    print(f"AVG Chat Server v{VERSION}", flush=True)
+    print(f"Listening on 0.0.0.0:{PORT}", flush=True)
 
     async with serve(
         client_handler,
-        "0.0.0.0",
-        PORT,
+        host="0.0.0.0",
+        port=PORT,
+        process_request=http_health_check,
         max_size=8 * 1024 * 1024,
         ping_interval=20,
         ping_timeout=30
     ):
+        print("HTTP and WebSocket server ready.", flush=True)
         await asyncio.Future()
 
 
