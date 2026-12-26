@@ -1,5 +1,4 @@
 """AVG Chat Server v2.8 — Render HTTP + WebSocket."""
-
 import asyncio
 import json
 import os
@@ -9,30 +8,15 @@ import hmac
 import time
 import uuid
 import traceback
-
 from pathlib import Path
 from http import HTTPStatus
-
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
-
-
 VERSION = "2.8"
 PORT = int(os.environ.get("PORT", "10000"))
-
-DATA_FILE = Path(
-    os.environ.get("DATA_FILE", "avg_chat_data2.json")
+DATA_FILE = Path( os.environ.get("DATA_FILE", "avg_chat_data2.json")
 )
-
-DEFAULT_DATA = {
-    "users": {},
-    "sessions": {},
-    "friends": {},
-    "requests": [],
-    "servers": {},
-    "chats": {},
-    "messages": {},
-    "images": {}
+DEFAULT_DATA = {"users": {},"sessions": {},"friends": {},"requests": [],"servers": {},"chats": {},"messages": {},  "images": {}
 }
 
 connections = {}
