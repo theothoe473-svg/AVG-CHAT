@@ -1,4 +1,4 @@
-"""AVG Chat server — v2.4 WebSocket Fix."""
+"""AVG Chat v2.4.1 — WebSocket startup fix."""
 
 import hashlib
 import hmac
@@ -15,18 +15,24 @@ from psycopg.types.json import Jsonb
 from websockets.sync.server import serve
 from websockets.exceptions import ConnectionClosed
 
+
+# ==================================================
+# CONFIGURATION
+# ==================================================
+
 FOLDER = Path(__file__).resolve().parent
 DATA = FOLDER / "avg_chat_data2.json"
 
 MAX_LINE = 8_000_000
+
 BACKUP_INTERVAL = 180
 BACKUP_KEEP = 20
+
+DATABASE_URL = os.environ["DATABASE_URL"]
 
 lock = threading.RLock()
 calls = {}
 stop_backups = threading.Event()
-
-DATABASE_URL = os.environ["DATABASE_URL"]
 
 state = {
     "users": {},
@@ -40,8 +46,16 @@ state = {
 }
 
 
+# ==================================================
+# NEON DATABASE
+# ==================================================
+
 def load_state():
-    with psycopg.connect(DATABASE_URL) as db:
+    with psycopg.connect(
+        DATABASE_URL,
+        connect_timeout=20
+    ) as db:
+
         db.execute("""
             CREATE TABLE IF NOT EXISTS avg_state (
                 id INTEGER PRIMARY KEY,
@@ -52,16 +66,23 @@ def load_state():
         db.execute("""
             CREATE TABLE IF NOT EXISTS avg_backups (
                 id BIGSERIAL PRIMARY KEY,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                created_at TIMESTAMPTZ NOT NULL
+                    DEFAULT NOW(),
                 data JSONB NOT NULL
             )
         """)
 
-        row = db.execute(
-            "SELECT data FROM avg_state WHERE id = 1"
-        ).fetchone()
+        row = db.execute("""
+            SELECT data
+            FROM avg_state
+            WHERE id = 1
+        """).fetchone()
 
         if row is not None:
+            print(
+                "AVG Chat: Existing database loaded.",
+                flush=True
+            )
             return row[0]
 
         initial = (
@@ -70,33 +91,72 @@ def load_state():
             else state
         )
 
-        db.execute(
-            "INSERT INTO avg_state (id, data) VALUES (1, %s)",
-            (Jsonb(initial),)
-        )
+        db.execute("""
+            INSERT INTO avg_state (id, data)
+            VALUES (1, %s)
+        """, (Jsonb(initial),))
 
         return initial
 
 
 state = load_state()
 
+# Add missing containers without clearing existing data.
+for key in (
+    "users",
+    "sessions",
+    "friends",
+    "requests",
+    "servers",
+    "chats",
+    "messages",
+    "images"
+):
+    state.setdefault(key, {})
+
+
+def save():
+    with lock:
+        with psycopg.connect(
+            DATABASE_URL,
+            connect_timeout=20
+        ) as db:
+
+            db.execute("""
+                UPDATE avg_state
+                SET data = %s
+                WHERE id = 1
+            """, (Jsonb(state),))
+
+
+# ==================================================
+# AUTOMATIC CLOUD BACKUPS
+# ==================================================
 
 def backup_once():
-    with psycopg.connect(DATABASE_URL) as db:
+    with psycopg.connect(
+        DATABASE_URL,
+        connect_timeout=20
+    ) as db:
+
         db.execute("""
             INSERT INTO avg_backups (data)
-            SELECT data FROM avg_state WHERE id = 1
+            SELECT data
+            FROM avg_state
+            WHERE id = 1
         """)
 
         db.execute("""
             DELETE FROM avg_backups
             WHERE id NOT IN (
-                SELECT id FROM avg_backups
-                ORDER BY id DESC LIMIT %s
+                SELECT id
+                FROM avg_backups
+                ORDER BY id DESC
+                LIMIT %s
             )
         """, (BACKUP_KEEP,))
 
-    print("AVG Chat: cloud backup saved.", flush=True)
+    print("AVG Chat: Backup saved.", flush=True)
 
 
 def backup_loop():
@@ -105,11 +165,15 @@ def backup_loop():
             backup_once()
         except Exception as exc:
             print(
-                "AVG Chat: backup failed:",
+                "Backup failed:",
                 type(exc).__name__,
                 flush=True
             )
 
+
+# ==================================================
+# HELPERS
+# ==================================================
 
 class Refused(Exception):
     pass
@@ -118,15 +182,6 @@ class Refused(Exception):
 def need(condition, message="That is not allowed."):
     if not condition:
         raise Refused(message)
-
-
-def save():
-    with lock:
-        with psycopg.connect(DATABASE_URL) as db:
-            db.execute(
-                "UPDATE avg_state SET data = %s WHERE id = 1",
-                (Jsonb(state),)
-            )
 
 
 def hashed(secret, salt):
@@ -155,7 +210,7 @@ def new_chat(kind, name, members):
     state["chats"][chat_id] = {
         "kind": kind,
         "name": name,
-        "members": members
+        "members": list(dict.fromkeys(members))
     }
 
     state["messages"][chat_id] = []
@@ -167,19 +222,22 @@ def public(user_id):
 
     return {
         "name": user["name"],
-        "key": user["public"]
+        "key": user.get("public", "")
     }
 
 
 def sign_in(user_id):
     token = secrets.token_hex(32)
+
     state["sessions"][token] = user_id
     save()
 
     return {
         "token": token,
         "id": user_id,
-        "locked": state["users"][user_id]["locked"]
+        "locked": state["users"][user_id].get(
+            "locked", ""
+        )
     }
 
 
@@ -203,14 +261,21 @@ def friend_ids(me, ids):
     return ids
 
 
+# ==================================================
+# REQUEST HANDLER
+# ==================================================
+
 def handle(request):
 
     def text(key, limit=200):
         value = request.get(key, "")
+
         need(
-            isinstance(value, str) and len(value) <= limit,
-            "Too long."
+            isinstance(value, str)
+            and len(value) <= limit,
+            "Invalid request."
         )
+
         return value
 
     op = text("op")
@@ -222,11 +287,14 @@ def handle(request):
 
         need(
             0 < len(name) <= 32,
-            "Use a username up to 32 letters."
+            "Use a username up to 32 characters."
         )
 
         with lock:
-            need(not find_user(name), "That username is taken.")
+            need(
+                not find_user(name),
+                "That username is taken."
+            )
 
             user_id = secrets.token_hex(8)
             salt = secrets.token_hex(16)
@@ -260,16 +328,20 @@ def handle(request):
 
     with lock:
         me = state["sessions"].get(text("token"))
-        need(me, "Please log in again.")
+
+        need(
+            me and me in state["users"],
+            "Please log in again."
+        )
 
         friends = state["friends"]
         requests = state["requests"]
 
         # LOGOUT
         if op == "logout":
-            del state["sessions"][text("token")]
+            state["sessions"].pop(text("token"), None)
 
-        # REFRESH / POLLING
+        # RESUME / POLL
         elif op in ("resume", "poll"):
             chats = {
                 i: c
@@ -298,8 +370,12 @@ def handle(request):
             if current in chats:
                 history = [
                     m
-                    for m in state["messages"][current][-200:]
-                    if me in m["packet"]["keys"]
+                    for m in state["messages"].get(
+                        current, []
+                    )[-200:]
+                    if me in m.get(
+                        "packet", {}
+                    ).get("keys", {})
                 ][-100:]
 
                 people.update(m["user"] for m in history)
@@ -315,6 +391,7 @@ def handle(request):
                 "people": {
                     i: public(i)
                     for i in people
+                    if i in state["users"]
                 },
                 "calls": {
                     i: list(calls[i])
@@ -350,7 +427,7 @@ def handle(request):
             if me not in pending:
                 pending.append(me)
 
-        # ACCEPT OR DECLINE FRIEND REQUEST
+        # ANSWER FRIEND REQUEST
         elif op == "answer":
             other = text("user")
             need(other in requests.get(me, []))
@@ -358,8 +435,12 @@ def handle(request):
             requests[me].remove(other)
 
             if text("accept") == "yes":
-                friends.setdefault(me, []).append(other)
-                friends.setdefault(other, []).append(me)
+                if other not in friends.setdefault(me, []):
+                    friends[me].append(other)
+
+                if me not in friends.setdefault(other, []):
+                    friends[other].append(me)
+
                 new_chat("dm", "", [me, other])
 
         # CREATE GROUP
@@ -370,7 +451,9 @@ def handle(request):
             new_chat(
                 "group",
                 name,
-                [me, *friend_ids(me, request.get("users"))]
+                [me, *friend_ids(
+                    me, request.get("users")
+                )]
             )
 
         # CREATE SERVER
@@ -378,7 +461,10 @@ def handle(request):
             name = text("name", 32).strip()
             need(name, "Give the server a name.")
 
-            chat_id = new_chat("channel", "general", [me])
+            chat_id = new_chat(
+                "channel", "general", [me]
+            )
+
             server_id = secrets.token_hex(8)
 
             state["servers"][server_id] = {
@@ -400,7 +486,7 @@ def handle(request):
 
             need(
                 space["owner"] != me,
-                "The server owner cannot leave their own server."
+                "The owner cannot leave their own server."
             )
 
             space["members"].remove(me)
@@ -414,7 +500,7 @@ def handle(request):
             save()
             return {"server": sid}
 
-        # ADD CHANNEL OR INVITE
+        # ADD CHANNEL / INVITE
         elif op in ("add_channel", "invite"):
             space = state["servers"].get(text("server"))
 
@@ -449,9 +535,10 @@ def handle(request):
                         space["members"].append(user)
 
                         for chat_id in space["channels"]:
-                            state["chats"][chat_id][
-                                "members"
-                            ].append(user)
+                            chat = state["chats"].get(chat_id)
+
+                            if chat and user not in chat["members"]:
+                                chat["members"].append(user)
 
         # ADD GROUP MEMBERS
         elif op == "add_to_group":
@@ -478,22 +565,26 @@ def handle(request):
                 "Message not sent."
             )
 
-            state["messages"][chat_id].append({
+            state["messages"].setdefault(
+                chat_id, []
+            ).append({
                 "user": me,
                 "packet": packet
             })
 
         # PROFILE
         elif op == "profile":
-            user = state["users"].get(text("user"))
+            user_id = text("user")
+            user = state["users"].get(user_id)
+
             need(user, "User not found.")
 
             return {
-                "user": text("user"),
+                "user": user_id,
                 "name": user["name"],
-                "key": user["public"],
-                "avatar": user["avatar"],
-                "banner": user["banner"]
+                "key": user.get("public", ""),
+                "avatar": user.get("avatar"),
+                "banner": user.get("banner")
             }
 
         # SET PROFILE IMAGE
@@ -505,20 +596,23 @@ def handle(request):
 
             image_id = secrets.token_hex(16)
 
-            state["images"].pop(
-                state["users"][me][kind], None
-            )
+            old_image = state["users"][me].get(kind)
+
+            if old_image:
+                state["images"].pop(old_image, None)
 
             state["images"][image_id] = data
             state["users"][me][kind] = image_id
 
         # GET PROFILE IMAGE
         elif op == "image":
-            data = state["images"].get(text("image"))
+            image_id = text("image")
+            data = state["images"].get(image_id)
+
             need(data is not None, "Image not found.")
 
             return {
-                "image": text("image"),
+                "image": image_id,
                 "data": data
             }
 
@@ -529,9 +623,16 @@ def handle(request):
         return {}
 
 
+# ==================================================
+# CALL RELAY
+# ==================================================
+
 def call_handler(ws, request):
     with lock:
-        me = state["sessions"].get(request.get("token"))
+        me = state["sessions"].get(
+            request.get("token")
+        )
+
         chat_id = request.get("chat")
         chat = state["chats"].get(chat_id)
 
@@ -541,7 +642,9 @@ def call_handler(ws, request):
             and chat["kind"] != "channel"
             and me in chat["members"]
         ):
-            ws.send(json.dumps({"error": "Call not allowed."}))
+            ws.send(json.dumps({
+                "error": "Call not allowed."
+            }))
             return
 
         room = calls.setdefault(chat_id, {})
@@ -551,8 +654,9 @@ def call_handler(ws, request):
         ws.send(json.dumps({"ok": True}))
 
         while room.get(me) is outgoing:
+
             while not outgoing.empty():
-                ws.send(outgoing.get())
+                ws.send(outgoing.get_nowait())
 
             try:
                 data = ws.recv(timeout=0.05)
@@ -583,6 +687,10 @@ def call_handler(ws, request):
                 calls.pop(chat_id, None)
 
 
+# ==================================================
+# WEBSOCKET CONNECTION
+# ==================================================
+
 def websocket_handler(ws):
     try:
         for message in ws:
@@ -603,10 +711,11 @@ def websocket_handler(ws):
 
                 try:
                     reply = handle(request)
-                except Refused as error:
-                    reply = {"error": str(error)}
+                except Refused as exc:
+                    reply = {"error": str(exc)}
 
                 reply["op"] = request.get("op")
+
                 ws.send(json.dumps(reply))
 
             except ConnectionClosed:
@@ -614,7 +723,7 @@ def websocket_handler(ws):
 
             except Exception as exc:
                 print(
-                    "AVG Chat request error:",
+                    "Request failed:",
                     type(exc).__name__,
                     flush=True
                 )
@@ -632,15 +741,20 @@ def websocket_handler(ws):
         pass
 
 
+# ==================================================
 # SERVER STARTUP
+# ==================================================
+
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "7878"))
+
+    port = int(os.environ.get("PORT", "10000"))
 
     backup_thread = threading.Thread(
         target=backup_loop,
         daemon=True,
         name="AVG-Chat-Cloud-Backups"
     )
+
     backup_thread.start()
 
     try:
@@ -648,14 +762,14 @@ if __name__ == "__main__":
             websocket_handler,
             "0.0.0.0",
             port,
-            max_size=MAX_LINE,
-            ping_interval=20,
-            ping_timeout=30
+            max_size=MAX_LINE
         ) as server:
+
             print(
-                f"AVG Chat v2.4 WebSocket running on port {port}",
+                f"AVG Chat v2.4.1 running on port {port}",
                 flush=True
             )
+
             server.serve_forever()
 
     finally:
