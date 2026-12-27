@@ -658,7 +658,7 @@ class Hub:
             raise ValueError("The bot is still starting. Try again in a moment.")
         found = await self.bot.find_user(username)
         if not found:
-            raise ValueError("Nobody with that username shares a server with the bot.")
+            raise ValueError("User not found. Without a shared server, enter their numeric Discord user ID or paste their Discord mention.")
         did, name, avatar = found
         old = self.users[uid]["friends"].get(did)
         if old:
@@ -711,17 +711,33 @@ class Hub:
         return text
 
     async def from_discord(self, did, name, avatar, text, reply_to=None):
-        """Returns a line to send back if the message could not be passed on."""
+        """Route a Discord DM to the intended Lighthouse account."""
         mine = [u for u, data in self.users.items()
                 if data["friends"].get(did, {}).get("status") == "accepted"]
         if not mine:
             return "You have no Lighthouse friends yet."
-        target = self.state["replies"].get(reply_to)
+        target = None
+        match = re.match(r"^@([A-Za-z0-9_.-]{1,32})(?:\s+|[:,]\s*)(.*)$", text, re.S)
+        if match:
+            wanted, text = match.group(1).casefold(), match.group(2).strip()
+            matches = [u for u in mine if self.users[u]["name"].casefold() == wanted]
+            if len(matches) == 1:
+                target = matches[0]
+            elif not matches:
+                return ("Not sent. No Lighthouse friend named @" + wanted + ". "
+                        "Use one of: " + ", ".join("@" + self.users[u]["name"] for u in mine))
+            else:
+                return "Not sent. That Lighthouse name is ambiguous."
+        if target is None:
+            target = self.state["replies"].get(reply_to)
         if target not in mine:
             if len(mine) > 1:
-                return ("Not sent. Use Discord's Reply on a message from the person you mean: "
-                        + ", ".join(self.users[u]["name"] for u in mine))
+                return ("Not sent. Start your message with @username (for example, @admin hello), "
+                        "or use Discord Reply. Available: "
+                        + ", ".join("@" + self.users[u]["name"] for u in mine))
             target = mine[0]
+        if not text:
+            return "Not sent. Add a message after the @username."
         self.users[target]["friends"][did].update(name=name, avatar=avatar)
         await self.push(target, {"op": "message", "uid": did, "name": name,
                                  "avatar": avatar, "text": text})
@@ -744,9 +760,22 @@ class Bot(discord.Client):
         return base64.b64encode(data).decode()
 
     async def find_user(self, username):
+        # Discord bots cannot globally search usernames. IDs and user mentions
+        # can be fetched globally and do not require a mutual server.
+        raw_id = username.strip()
+        mention = re.fullmatch(r"<@!?(\d{15,22})>", raw_id)
+        if mention:
+            raw_id = mention.group(1)
+        if raw_id.isdigit() and 15 <= len(raw_id) <= 22:
+            try:
+                user = self.get_user(int(raw_id)) or await self.fetch_user(int(raw_id))
+                if not user.bot:
+                    return str(user.id), user.global_name or user.name, await self.picture(user)
+            except discord.NotFound:
+                return None
         for guild in self.guilds:
             for member in await guild.query_members(query=username, limit=100):
-                if member.name == username and not member.bot:
+                if member.name.casefold() == username.casefold() and not member.bot:
                     return str(member.id), member.global_name or member.name, await self.picture(member)
 
     async def send_dm(self, did, text, view=None):
@@ -842,7 +871,7 @@ async def discord_handler(http_request):
                     await hub.from_lighthouse(uid, message)
                     await socket.send_json({"op": "sent", "nonce": message.get("nonce")})
             except (ValueError, discord.HTTPException) as error:
-                text = ("Discord would not deliver that. Their DMs may be closed."
+                text = ("Discord could not deliver the DM. They may need to share a server with the bot and allow DMs."
                         if isinstance(error, discord.HTTPException) else str(error))
                 await socket.send_json({"op": "error", "text": text,
                                         "nonce": message.get("nonce")})
