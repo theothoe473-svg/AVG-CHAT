@@ -714,6 +714,23 @@ class Hub:
         """Route a Discord DM to the intended Lighthouse account."""
         mine = [u for u, data in self.users.items()
                 if data["friends"].get(did, {}).get("status") == "accepted"]
+
+        # Text command: /remove @username removes this Discord user from that
+        # specific Lighthouse account, without affecting their other friends.
+        remove = re.fullmatch(r"/remove\s+@?([A-Za-z0-9_.-]{1,32})\s*", text.strip(), re.I)
+        if remove:
+            wanted = remove.group(1).casefold()
+            matches = [u for u in mine
+                       if self.users[u]["name"].casefold() == wanted]
+            if len(matches) == 1:
+                return await self.answer(did, matches[0], "remove")
+            if not mine:
+                return "You have no accepted Lighthouse friendships to remove."
+            if not matches:
+                return ("No accepted Lighthouse friendship found for @" + wanted + ". "
+                        "Available: " + ", ".join("@" + self.users[u]["name"] for u in mine))
+            return "That Lighthouse username is ambiguous."
+
         if not mine:
             return "You have no Lighthouse friends yet."
         target = None
