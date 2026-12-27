@@ -17,7 +17,6 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiohttp import web, WSMsgType
-from PIL import Image
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("avg")
@@ -113,6 +112,14 @@ class Store:
 
 store = Store()
 seen, typing, calls, failures = {}, {}, {}, {}
+ready = asyncio.Event()  # set once the database is loaded
+
+
+async def wait_for_database():
+    try:
+        await asyncio.wait_for(ready.wait(), 15)
+    except asyncio.TimeoutError:
+        raise Refused("The server can't reach its database yet. Check the Render logs.")
 
 
 def table(name):
@@ -225,6 +232,7 @@ async def hash_secret(secret, salt):
 
 def small_icon(data):
     """Server icons are sent with every poll, so keep them tiny."""
+    from PIL import Image  # loaded on first use, so the server starts faster
     try:
         picture = Image.open(io.BytesIO(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))))
         if picture.width * picture.height > 4_000_000:
@@ -600,6 +608,7 @@ async def socket_handler(http_request):
         try:
             request = json.loads(message.data)
             op = request.get("op")
+            await wait_for_database()
             if op == "call":
                 await run_call(ws, request)
                 break
@@ -626,18 +635,38 @@ async def retry_writes():
         await store.flush()
 
 
+async def load_database(url):
+    """Runs in the background, so Render sees the server listening right away."""
+    started = time.monotonic()
+    while True:
+        try:
+            await store.open(url)
+            break
+        except Exception:
+            log.exception("Cannot open the database. Check DATABASE_URL. Retrying...")
+            if store.pool:
+                store.pool.terminate()
+                store.pool = None
+            await asyncio.sleep(5)
+    ready.set()
+    log.info("Loaded %d accounts in %.1f s", len(table("users")), time.monotonic() - started)
+
+
 async def lifecycle(app):
-    url = os.environ.get("DATABASE_URL")
+    url = os.environ.get("DATABASE_URL", "").strip()
+    loader = None
     if url:
-        await store.open(url)
-        log.info("Loaded %d accounts", len(table("users")))
+        loader = asyncio.create_task(load_database(url))
     elif os.environ.get("MEMORY_ONLY") == "1":
         log.warning("MEMORY_ONLY: all data is lost when the server stops")
+        ready.set()
     else:
         raise SystemExit("Set the DATABASE_URL environment variable.")
-    task = asyncio.create_task(retry_writes())
+    writer = asyncio.create_task(retry_writes())
     yield
-    task.cancel()
+    writer.cancel()
+    if loader:
+        loader.cancel()
     await store.flush()
     if store.pool:
         await store.pool.close()
