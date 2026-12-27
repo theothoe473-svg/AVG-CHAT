@@ -715,8 +715,27 @@ class Hub:
         mine = [u for u, data in self.users.items()
                 if data["friends"].get(did, {}).get("status") == "accepted"]
 
-        # Text command: /remove @username removes this Discord user from that
-        # specific Lighthouse account, without affecting their other friends.
+        # Text command: /add @username adds this Discord user to that
+        # Lighthouse account. /remove @username removes only that pairing.
+        add = re.fullmatch(r"/add\s+@?([A-Za-z0-9_.-]{1,32})\s*", text.strip(), re.I)
+        if add:
+            wanted = add.group(1).casefold()
+            matches = [u for u, data in self.users.items()
+                       if data.get("name", "").casefold() == wanted]
+            if len(matches) != 1:
+                if not matches:
+                    return "No Lighthouse account found named @" + wanted + ". Check the username and try again."
+                return "That Lighthouse username is ambiguous."
+            target = matches[0]
+            existing = self.users[target]["friends"].get(did)
+            if existing and existing.get("status") == "accepted":
+                return "You are already friends with @" + self.users[target]["name"] + "."
+            friend = {"name": name, "avatar": avatar, "status": "accepted"}
+            self.users[target]["friends"][did] = friend
+            self.save()
+            await self.push(target, {"op": "friend", "uid": did, **friend})
+            return "Added you as a friend on Lighthouse account @" + self.users[target]["name"] + "."
+
         remove = re.fullmatch(r"/remove\s+@?([A-Za-z0-9_.-]{1,32})\s*", text.strip(), re.I)
         if remove:
             wanted = remove.group(1).casefold()
