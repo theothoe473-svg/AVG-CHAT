@@ -3,6 +3,7 @@
 Environment variables:
   DATABASE_URL  Postgres connection string (required, so data survives restarts)
   ADMIN_ID      optional user ID allowed to use the admin commands
+  DISCORD_BOT_TOKEN  optional; turns on Discord friends and DMs
 """
 import asyncio
 import base64
@@ -16,6 +17,7 @@ import secrets
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import discord
 from aiohttp import web, WSMsgType
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -39,7 +41,7 @@ class Store:
     """Everything is held in memory and every change is copied to Postgres.
     Polls never touch the database, so a free database can go to sleep."""
 
-    TABLES = ("users", "names", "sessions", "chats", "servers", "messages", "images")
+    TABLES = ("users", "names", "sessions", "chats", "servers", "messages", "images", "bridge")
 
     def __init__(self):
         self.data = {name: {} for name in self.TABLES}
@@ -561,6 +563,297 @@ def server_command(uid, request):
     raise Refused("Unknown command.")
 
 
+# ---------------------------------------------------------------- discord
+REQUESTS_PER_HOUR = 5  # friend requests per account
+TOTAL_PER_HOUR = 30    # for everyone together
+
+
+class Button(discord.ui.DynamicItem[discord.ui.Button],
+             template=r"lh:(?P<action>accept|decline|remove):(?P<user>[0-9a-f]{16})"):
+    """Keeps working after the bot restarts."""
+    STYLES = {"accept": discord.ButtonStyle.success, "decline": discord.ButtonStyle.secondary,
+              "remove": discord.ButtonStyle.danger}
+
+    def __init__(self, action, user):
+        self.action, self.user = action, user
+        label = "Remove friend" if action == "remove" else action.title()
+        super().__init__(discord.ui.Button(label=label, style=self.STYLES[action],
+                                           custom_id=f"lh:{action}:{user}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["action"], match["user"])
+
+    async def callback(self, interaction):
+        await interaction.response.defer()
+        answer = await interaction.client.hub.answer(str(interaction.user.id), self.user, self.action)
+        view = view_of(self.user, "remove") if self.action == "accept" else None
+        await interaction.edit_original_response(content=answer, view=view)
+
+
+def view_of(user, *actions):
+    view = discord.ui.View(timeout=None)
+    for action in actions:
+        view.add_item(Button(action, user))
+    return view
+
+
+class Hub:
+    def __init__(self, bot):
+        self.bot = bot
+        self.online = {}   # lighthouse id -> websocket
+        self.recent = {}   # lighthouse id -> times of friend requests
+
+    @property
+    def state(self):
+        if "state" not in store.data["bridge"]:
+            store.put("bridge", "state", {"users": {}, "replies": {}, "next": 1})
+        return store.data["bridge"]["state"]
+
+    @property
+    def users(self):
+        return self.state["users"]
+
+    def save(self):
+        store.touch("bridge", "state")
+        asyncio.get_running_loop().create_task(store.flush())
+
+    # ----- Lighthouse side -----
+    def login(self, hello):
+        """The app proves who it is with its normal Lighthouse login."""
+        uid = session_user(hello.get("token"))
+        if not uid:
+            raise ValueError("Please log in again.")
+        user = self.users.setdefault(uid, {"name": "", "friends": {}, "pending": []})
+        user["name"] = table("users")[uid]["name"]
+        self.save()
+        return uid
+
+    async def push(self, uid, event):
+        """Send now if the app is open; messages are kept until it confirms them."""
+        if event["op"] == "message":
+            event["id"] = self.state["next"]
+            self.state["next"] += 1
+            self.users[uid]["pending"] = (self.users[uid]["pending"] + [event])[-200:]
+            self.save()
+        socket = self.online.get(uid)
+        if socket:
+            try:
+                await socket.send_str(json.dumps(event))
+            except (ConnectionError, RuntimeError):
+                pass
+
+    async def request(self, uid, username):
+        username = username.strip().lstrip("@").lower()
+        if len(username) < 2:
+            raise ValueError("Enter their Discord username.")
+        times = [t for t in self.recent.get(uid, []) if time.time() - t < 3600]
+        if len(times) >= REQUESTS_PER_HOUR:
+            raise ValueError("Too many friend requests. Try again in an hour.")
+        everyone = sum(time.time() - t < 3600 for ts in self.recent.values() for t in ts)
+        if everyone >= TOTAL_PER_HOUR:
+            raise ValueError("The bot is busy. Try again in an hour.")
+        self.recent[uid] = times + [time.time()]
+        if not self.bot.is_ready():
+            raise ValueError("The bot is still starting. Try again in a moment.")
+        found = await self.bot.find_user(username)
+        if not found:
+            raise ValueError("Nobody with that username shares a server with the bot.")
+        did, name, avatar = found
+        old = self.users[uid]["friends"].get(did)
+        if old:
+            raise ValueError({"accepted": "You are already friends.",
+                              "pending": "They have not answered yet."}.get(
+                                  old["status"], "They declined or removed you."))
+        me = self.users[uid]["name"]
+        await self.bot.send_dm(did, f"**{discord.utils.escape_markdown(me)}** sent you a "
+                               "friend request from Lighthouse.", view=view_of(uid, "accept", "decline"))
+        friend = {"name": name, "avatar": avatar, "status": "pending"}
+        self.users[uid]["friends"][did] = friend
+        self.save()
+        await self.push(uid, {"op": "friend", "uid": did, **friend})
+
+    async def from_lighthouse(self, uid, message):
+        did, text = str(message.get("uid")), str(message.get("text", "")).strip()
+        friend = self.users[uid]["friends"].get(did)
+        if not friend or friend["status"] != "accepted":
+            raise ValueError("You are not friends yet.")
+        if not 0 < len(text) <= 2000:
+            raise ValueError("Messages must be 1 to 2000 characters.")
+        try:
+            picture = base64.b64decode(message.get("avatar", ""), validate=True)[:200_000]
+        except ValueError:
+            picture = b""
+        sent = await self.bot.send_message(did, self.users[uid]["name"], picture, text)
+        self.state["replies"][sent] = uid
+        while len(self.state["replies"]) > 5000:
+            del self.state["replies"][next(iter(self.state["replies"]))]
+        self.save()
+
+    # ----- Discord side -----
+    async def answer(self, did, uid, action):
+        friend = self.users.get(uid, {}).get("friends", {}).get(did)
+        if not friend:
+            return "This request no longer exists."
+        name = self.users[uid]["name"]
+        if action == "accept" and friend["status"] == "pending":
+            friend["status"] = "accepted"
+            text = (f"You are now friends with **{name}**. Send a message here to reach them. "
+                    "With more than one Lighthouse friend, use Discord's Reply on their message.")
+        elif action == "decline" and friend["status"] == "pending":
+            friend["status"], text = "declined", f"You declined {name}'s request."
+        elif action == "remove":
+            friend["status"], text = "declined", f"You removed {name}."
+        else:
+            return "You already answered this."
+        self.save()
+        await self.push(uid, {"op": "friend", "uid": did, **friend})
+        return text
+
+    async def from_discord(self, did, name, avatar, text, reply_to=None):
+        """Returns a line to send back if the message could not be passed on."""
+        mine = [u for u, data in self.users.items()
+                if data["friends"].get(did, {}).get("status") == "accepted"]
+        if not mine:
+            return "You have no Lighthouse friends yet."
+        target = self.state["replies"].get(reply_to)
+        if target not in mine:
+            if len(mine) > 1:
+                return ("Not sent. Use Discord's Reply on a message from the person you mean: "
+                        + ", ".join(self.users[u]["name"] for u in mine))
+            target = mine[0]
+        self.users[target]["friends"][did].update(name=name, avatar=avatar)
+        await self.push(target, {"op": "message", "uid": did, "name": name,
+                                 "avatar": avatar, "text": text})
+
+
+class Bot(discord.Client):
+    def __init__(self):
+        intents = discord.Intents.default()  # DM text needs no privileged intent
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        self.hub = Hub(self)
+
+    async def setup_hook(self):
+        self.add_dynamic_items(Button)
+
+    def app_id(self):
+        return str(self.application_id or "")
+
+    async def picture(self, user):
+        data = await user.display_avatar.replace(size=64, static_format="png").read()
+        return base64.b64encode(data).decode()
+
+    async def find_user(self, username):
+        for guild in self.guilds:
+            for member in await guild.query_members(query=username, limit=100):
+                if member.name == username and not member.bot:
+                    return str(member.id), member.global_name or member.name, await self.picture(member)
+
+    async def send_dm(self, did, text, view=None):
+        user = self.get_user(int(did)) or await self.fetch_user(int(did))
+        await user.send(text, view=view)
+
+    async def send_message(self, did, name, picture, text):
+        """An embed showing the Lighthouse sender's name and picture."""
+        user = self.get_user(int(did)) or await self.fetch_user(int(did))
+        embed = discord.Embed(description=discord.utils.escape_markdown(text), colour=0xFFB454)
+        extra = {}
+        if picture:
+            extra["file"] = discord.File(io.BytesIO(picture), filename="avatar.png")
+            embed.set_author(name=f"{name} (Lighthouse)", icon_url="attachment://avatar.png")
+        else:
+            embed.set_author(name=f"{name} (Lighthouse)")
+        return str((await user.send(embed=embed, **extra)).id)
+
+    async def on_message(self, message):
+        if message.author.bot or message.guild is not None:
+            return
+        text = " ".join([message.content] + [a.url for a in message.attachments]).strip()
+        if not text:
+            return
+        reply_to = str(message.reference.message_id) if message.reference else None
+        problem = await self.hub.from_discord(
+            str(message.author.id), message.author.global_name or message.author.name,
+            await self.picture(message.author), text, reply_to)
+        if problem:
+            await message.channel.send(problem)
+
+
+bridge_bot = None
+
+
+async def run_discord(token):
+    """Runs beside the chat server. A Discord problem never stops the chats."""
+    global bridge_bot
+    await ready.wait()
+    while True:
+        bridge_bot = Bot()
+        try:
+            await bridge_bot.start(token)
+            return
+        except discord.LoginFailure:
+            log.error("Discord rejected DISCORD_BOT_TOKEN. Fix it in Render's Environment tab.")
+            bridge_bot = None
+            return
+        except Exception:
+            log.exception("Discord bot stopped. Retrying in a minute...")
+            await bridge_bot.close()
+            await asyncio.sleep(60)
+
+
+async def discord_handler(http_request):
+    """The app's Discord connection, at /discord."""
+    socket = web.WebSocketResponse(max_msg_size=400_000, heartbeat=30)
+    if not socket.can_prepare(http_request).ok:
+        return web.Response(text="Lighthouse Discord bridge.\n")
+    await socket.prepare(http_request)
+    uid = hub = None
+    try:
+        hello = json.loads((await socket.receive(timeout=15)).data)
+        await wait_for_database()
+        if not bridge_bot or not bridge_bot.application_id:
+            await socket.send_json({"op": "offline"})
+            return socket
+        hub = bridge_bot.hub
+        try:
+            uid = hub.login(hello)
+        except ValueError as error:
+            await socket.send_json({"op": "refused", "text": str(error)})
+            return socket
+        hub.online[uid] = socket
+        me = hub.users[uid]
+        await socket.send_json({"op": "welcome", "friends": me["friends"],
+                                "app_id": hub.bot.app_id()})
+        for event in list(me["pending"]):
+            await socket.send_json(event)
+        async for raw in socket:
+            if raw.type != WSMsgType.TEXT:
+                break
+            message = json.loads(raw.data)
+            op = message.get("op")
+            if op == "ack":
+                me["pending"] = [e for e in me["pending"] if e["id"] != message.get("id")]
+                hub.save()
+                continue
+            try:
+                if op == "request":
+                    await hub.request(uid, str(message.get("username", "")))
+                elif op == "send":
+                    await hub.from_lighthouse(uid, message)
+                    await socket.send_json({"op": "sent", "nonce": message.get("nonce")})
+            except (ValueError, discord.HTTPException) as error:
+                text = ("Discord would not deliver that. Their DMs may be closed."
+                        if isinstance(error, discord.HTTPException) else str(error))
+                await socket.send_json({"op": "error", "text": text,
+                                        "nonce": message.get("nonce")})
+    except (Refused, ConnectionError, asyncio.TimeoutError, ValueError, TypeError, AttributeError):
+        pass
+    finally:
+        if uid and hub.online.get(uid) is socket:
+            del hub.online[uid]
+    return socket
+
+
 # ---------------------------------------------------------------- connections
 async def run_call(ws, request):
     uid = session_user(request.get("token"))
@@ -663,7 +956,13 @@ async def lifecycle(app):
     else:
         raise SystemExit("Set the DATABASE_URL environment variable.")
     writer = asyncio.create_task(retry_writes())
+    token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    bot_task = asyncio.create_task(run_discord(token)) if token else None
     yield
+    if bot_task:
+        bot_task.cancel()
+    if bridge_bot:
+        await bridge_bot.close()
     writer.cancel()
     if loader:
         loader.cancel()
@@ -675,6 +974,7 @@ async def lifecycle(app):
 def main():
     app = web.Application()
     app.router.add_get("/", socket_handler)
+    app.router.add_get("/discord", discord_handler)
     app.cleanup_ctx.append(lifecycle)
     web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)),
                 access_log=None, shutdown_timeout=5)
