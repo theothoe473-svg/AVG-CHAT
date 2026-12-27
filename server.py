@@ -715,9 +715,9 @@ class Hub:
         mine = [u for u, data in self.users.items()
                 if data["friends"].get(did, {}).get("status") == "accepted"]
 
-        # Text command: /add @username adds this Discord user to that
-        # Lighthouse account. /remove @username removes only that pairing.
-        add = re.fullmatch(r"/add\s+@?([A-Za-z0-9_.-]{1,32})\s*", text.strip(), re.I)
+        # Text command: !add username adds this Discord user to that
+        # Lighthouse account. !remove username removes only that pairing.
+        add = re.fullmatch(r"!add\s+@?([A-Za-z0-9_.-]{1,32})\s*", text.strip(), re.I)
         if add:
             wanted = add.group(1).casefold()
             matches = [u for u, data in self.users.items()
@@ -736,7 +736,7 @@ class Hub:
             await self.push(target, {"op": "friend", "uid": did, **friend})
             return "Added you as a friend on Lighthouse account @" + self.users[target]["name"] + "."
 
-        remove = re.fullmatch(r"/remove\s+@?([A-Za-z0-9_.-]{1,32})\s*", text.strip(), re.I)
+        remove = re.fullmatch(r"!remove\s+@?([A-Za-z0-9_.-]{1,32})\s*", text.strip(), re.I)
         if remove:
             wanted = remove.group(1).casefold()
             matches = [u for u in mine
