@@ -1,593 +1,99 @@
-"""AVG Chat server — Debug 5."""
-
+"""Encryption helpers for AVG Chat. Keep this file next to the .pyw app.
+The server never needs it."""
+import base64
+import ctypes
 import hashlib
-import hmac
-import json
 import os
-import queue
-import secrets
-import select
-import socketserver
-import ssl
-import threading
-import time
-from pathlib import Path
 
-import secure
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import (X25519PrivateKey,
+                                                              X25519PublicKey)
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-FOLDER = Path(__file__).resolve().parent
-DATA = FOLDER / "avg_chat_data2.json"
-CERT = FOLDER / "server_cert.pem"
-KEY = FOLDER / "server_key.pem"
 
-MAX_LINE = 8_000_000
-lock = threading.RLock()
-calls = {}
+def b64(data):
+    return base64.urlsafe_b64encode(data).decode()
 
-state = {
-    "users": {},
-    "sessions": {},
-    "friends": {},
-    "requests": {},
-    "servers": {},
-    "chats": {},
-    "messages": {},
-    "images": {}
-}
 
-if DATA.exists():
-    state = json.loads(DATA.read_text(encoding="utf-8"))
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-class Refused(Exception):
-    pass
+def password_keys(name, password):
+    """Return (login secret for the server, key that locks the private key)."""
+    salt = b"avgchat:" + name.strip().casefold().encode()
+    both = hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1,
+                          maxmem=64 * 1024 * 1024, dklen=64)
+    return b64(both[:32]), both[32:]
 
 
-def need(condition, message="That is not allowed."):
-    if not condition:
-        raise Refused(message)
+def new_private_key():
+    return X25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+        serialization.NoEncryption())
 
 
-def save():
-    tmp = DATA.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    os.replace(tmp, DATA)
+def public_key(private):
+    key = X25519PrivateKey.from_private_bytes(private).public_key()
+    return b64(key.public_bytes(serialization.Encoding.Raw,
+                                serialization.PublicFormat.Raw))
 
 
-def hashed(secret, salt):
-    return hashlib.scrypt(
-        secret.encode(),
-        salt=bytes.fromhex(salt),
-        n=2**14,
-        r=8,
-        p=1
-    ).hex()
+def seal(key, data):
+    nonce = os.urandom(12)
+    return b64(nonce + AESGCM(key).encrypt(nonce, data, None))
 
 
-def find_user(name):
-    return next(
-        (
-            i for i, u in state["users"].items()
-            if u["name"].casefold() == name.casefold()
-        ),
-        None
-    )
+def unseal(key, text):
+    raw = unb64(text)
+    return AESGCM(key).decrypt(raw[:12], raw[12:], None)
 
 
-def new_chat(kind, name, members):
-    chat_id = secrets.token_hex(8)
+def _pair_key(private, public, context):
+    shared = X25519PrivateKey.from_private_bytes(private).exchange(
+        X25519PublicKey.from_public_bytes(unb64(public)))
+    return HKDF(hashes.SHA256(), 32, None, b"avgchat-v1|" + context).derive(shared)
 
-    state["chats"][chat_id] = {
-        "kind": kind,
-        "name": name,
-        "members": members
-    }
 
-    state["messages"][chat_id] = []
-    return chat_id
+def encrypt_for(private, member_keys, context, data):
+    """Encrypt once, then wrap the message key for each member."""
+    key, nonce = os.urandom(32), os.urandom(12)
+    body = AESGCM(key).encrypt(nonce, data, context)
+    bound = context + hashlib.sha256(nonce + body).digest()
+    keys = {}
+    for user, public in member_keys.items():
+        wrap_nonce = os.urandom(12)
+        wrapped = AESGCM(_pair_key(private, public, context)).encrypt(wrap_nonce, key, bound)
+        keys[user] = b64(wrap_nonce + wrapped)
+    return {"n": b64(nonce), "d": b64(body), "k": keys}
 
 
-def public(user_id):
-    user = state["users"][user_id]
+def decrypt_from(private, my_id, sender_public, context, packet):
+    nonce, body = unb64(packet["n"]), unb64(packet["d"])
+    wrapped = unb64(packet["k"][my_id])
+    bound = context + hashlib.sha256(nonce + body).digest()
+    key = AESGCM(_pair_key(private, sender_public, context)).decrypt(
+        wrapped[:12], wrapped[12:], bound)
+    return AESGCM(key).decrypt(nonce, body, context)
 
-    return {
-        "name": user["name"],
-        "key": user["public"]
-    }
 
+class _Blob(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.POINTER(ctypes.c_char))]
 
-def sign_in(user_id):
-    token = secrets.token_hex(32)
-    state["sessions"][token] = user_id
-    save()
 
-    return {
-        "token": token,
-        "id": user_id,
-        "locked": state["users"][user_id]["locked"]
-    }
-
-
-def my_chat(me, chat_id):
-    chat = state["chats"].get(chat_id)
-    need(chat and me in chat["members"])
-    return chat
-
-
-def friend_ids(me, ids):
-    need(
-        isinstance(ids, list)
-        and ids
-        and all(
-            i in state["friends"].get(me, [])
-            for i in ids
-        ),
-        "You can only add friends."
-    )
-
-    return ids
-
-
-def handle(request):
-
-    def text(key, limit=200):
-        value = request.get(key, "")
-        need(
-            isinstance(value, str) and len(value) <= limit,
-            "Too long."
-        )
-        return value
-
-    op = text("op")
-
-    # REGISTER
-    if op == "register":
-        name = text("name").strip()
-        secret = text("secret")
-
-        need(
-            0 < len(name) <= 32,
-            "Use a username up to 32 letters."
-        )
-
-        with lock:
-            need(not find_user(name), "That username is taken.")
-
-            user_id = secrets.token_hex(8)
-            salt = secrets.token_hex(16)
-
-            state["users"][user_id] = {
-                "name": name,
-                "salt": salt,
-                "hash": hashed(secret, salt),
-                "public": text("public"),
-                "locked": text("locked"),
-                "avatar": None,
-                "banner": None
-            }
-
-            return sign_in(user_id)
-
-    # LOGIN
-    if op == "login":
-        with lock:
-            user_id = find_user(text("name").strip())
-            user = state["users"].get(user_id)
-
-            if user and hmac.compare_digest(
-                user["hash"],
-                hashed(text("secret"), user["salt"])
-            ):
-                return sign_in(user_id)
-
-        time.sleep(1)
-        raise Refused("Wrong username or password.")
-
-    with lock:
-        me = state["sessions"].get(text("token"))
-        need(me, "Please log in again.")
-
-        friends = state["friends"]
-        requests = state["requests"]
-
-        # LOGOUT
-        if op == "logout":
-            del state["sessions"][text("token")]
-
-        # REFRESH / POLLING
-        elif op in ("resume", "poll"):
-            chats = {
-                i: c
-                for i, c in state["chats"].items()
-                if me in c["members"]
-            }
-
-            servers = {
-                i: s
-                for i, s in state["servers"].items()
-                if me in s["members"]
-            }
-
-            people = {
-                me,
-                *friends.get(me, []),
-                *requests.get(me, [])
-            }
-
-            for chat in chats.values():
-                people.update(chat["members"])
-
-            current = text("chat")
-            history = []
-
-            if current in chats:
-                history = [
-                    m
-                    for m in state["messages"][current][-200:]
-                    if me in m["packet"]["keys"]
-                ][-100:]
-
-                people.update(m["user"] for m in history)
-
-            return {
-                "id": me,
-                "chat": current,
-                "messages": history,
-                "chats": chats,
-                "servers": servers,
-                "friends": friends.get(me, []),
-                "requests": requests.get(me, []),
-                "people": {
-                    i: public(i) for i in people
-                },
-                "calls": {
-                    i: list(calls[i])
-                    for i in chats
-                    if calls.get(i)
-                }
-            }
-
-        # FRIEND REQUEST
-        elif op == "friend":
-            other = find_user(text("name").strip())
-
-            need(
-                other and other != me,
-                "No user with that name."
-            )
-
-            need(
-                other not in friends.get(me, []),
-                "You are already friends."
-            )
-
-            if other in requests.get(me, []):
-                return handle({
-                    **request,
-                    "op": "answer",
-                    "user": other,
-                    "accept": "yes"
-                })
-
-            pending = requests.setdefault(other, [])
-
-            if me not in pending:
-                pending.append(me)
-
-        # ACCEPT OR DECLINE FRIEND REQUEST
-        elif op == "answer":
-            other = text("user")
-            need(other in requests.get(me, []))
-
-            requests[me].remove(other)
-
-            if text("accept") == "yes":
-                friends.setdefault(me, []).append(other)
-                friends.setdefault(other, []).append(me)
-                new_chat("dm", "", [me, other])
-
-        # CREATE GROUP
-        elif op == "new_group":
-            name = text("name", 32).strip()
-            need(name, "Give the group a name.")
-
-            new_chat(
-                "group",
-                name,
-                [me, *friend_ids(me, request.get("users"))]
-            )
-
-        # CREATE SERVER
-        elif op == "new_server":
-            name = text("name", 32).strip()
-            need(name, "Give the server a name.")
-
-            chat_id = new_chat("channel", "general", [me])
-            server_id = secrets.token_hex(8)
-
-            state["servers"][server_id] = {
-                "name": name,
-                "owner": me,
-                "members": [me],
-                "channels": [chat_id]
-            }
-
-        # LEAVE SERVER — NEW FIX
-        elif op == "leave_server":
-            sid = text("server")
-            space = state["servers"].get(sid)
-
-            need(
-                space and me in space["members"],
-                "You are not in this server."
-            )
-
-            need(
-                space["owner"] != me,
-                "The server owner cannot leave their own server."
-            )
-
-            space["members"].remove(me)
-
-            for chat_id in space.get("channels", []):
-                chat = state["chats"].get(chat_id)
-
-                if chat and me in chat["members"]:
-                    chat["members"].remove(me)
-
-            save()
-            return {"server": sid}
-
-        # ADD CHANNEL OR INVITE
-        elif op in ("add_channel", "invite"):
-            space = state["servers"].get(text("server"))
-
-            need(
-                space and space["owner"] == me,
-                "Only the server owner can do that."
-            )
-
-            if op == "add_channel":
-                name = (
-                    text("name", 32)
-                    .strip()
-                    .lower()
-                    .replace(" ", "-")
-                )
-
-                need(name, "Give the channel a name.")
-
-                space["channels"].append(
-                    new_chat(
-                        "channel",
-                        name,
-                        list(space["members"])
-                    )
-                )
-
-            else:
-                for user in friend_ids(
-                    me, request.get("users")
-                ):
-                    if user not in space["members"]:
-                        space["members"].append(user)
-
-                        for chat_id in space["channels"]:
-                            state["chats"][chat_id][
-                                "members"
-                            ].append(user)
-
-        # ADD GROUP MEMBERS
-        elif op == "add_to_group":
-            chat = my_chat(me, text("chat"))
-            need(chat["kind"] == "group")
-
-            for user in friend_ids(
-                me, request.get("users")
-            ):
-                if user not in chat["members"]:
-                    chat["members"].append(user)
-
-        # SEND MESSAGE
-        elif op == "send":
-            chat_id = text("chat")
-            chat = my_chat(me, chat_id)
-            packet = request.get("packet")
-
-            need(
-                isinstance(packet, dict)
-                and isinstance(packet.get("keys"), dict)
-                and set(packet["keys"]) <= set(chat["members"])
-                and len(json.dumps(packet)) < 100_000,
-                "Message not sent."
-            )
-
-            state["messages"][chat_id].append({
-                "user": me,
-                "packet": packet
-            })
-
-        # PROFILE
-        elif op == "profile":
-            user = state["users"].get(text("user"))
-            need(user, "User not found.")
-
-            return {
-                "user": text("user"),
-                "name": user["name"],
-                "key": user["public"],
-                "avatar": user["avatar"],
-                "banner": user["banner"]
-            }
-
-        # SET PROFILE IMAGE
-        elif op == "set_image":
-            data = text("data", 7_000_000)
-            kind = text("kind")
-
-            need(kind in ("avatar", "banner") and data)
-
-            image_id = secrets.token_hex(16)
-
-            state["images"].pop(
-                state["users"][me][kind], None
-            )
-
-            state["images"][image_id] = data
-            state["users"][me][kind] = image_id
-
-        # GET PROFILE IMAGE
-        elif op == "image":
-            data = state["images"].get(text("image"))
-            need(data is not None, "Image not found.")
-
-            return {
-                "image": text("image"),
-                "data": data
-            }
-
-        else:
-            raise Refused("Unknown request.")
-
-        save()
-        return {}
-
-
-class Handler(socketserver.BaseRequestHandler):
-
-    def handle(self):
-        try:
-            self.request.settimeout(15)
-
-            conn = self.server.tls.wrap_socket(
-                self.request,
-                server_side=True
-            )
-
-            conn.settimeout(None)
-
-            with conn, conn.makefile("rb") as reader:
-                while True:
-                    line = reader.readline(MAX_LINE)
-
-                    if not line.endswith(b"\n"):
-                        return
-
-                    request = json.loads(line)
-
-                    if request.get("op") == "call":
-                        self.call(conn, request)
-                        return
-
-                    try:
-                        reply = handle(request)
-                    except Refused as error:
-                        reply = {"error": str(error)}
-
-                    reply["op"] = request.get("op")
-
-                    conn.sendall(
-                        json.dumps(reply).encode() + b"\n"
-                    )
-
-        except (
-            OSError,
-            ValueError,
-            AttributeError,
-            KeyError,
-            TypeError
-        ):
-            return
-
-    def call(self, conn, request):
-        with lock:
-            me = state["sessions"].get(request.get("token"))
-            chat = state["chats"].get(request.get("chat"))
-
-            if not (
-                me
-                and chat
-                and chat["kind"] != "channel"
-                and me in chat["members"]
-            ):
-                return
-
-            room = calls.setdefault(request["chat"], {})
-            outgoing = room[me] = queue.Queue(maxsize=50)
-
-        buffer = bytearray()
-
-        try:
-            conn.settimeout(10)
-            conn.sendall(b'{"ok": true}\n')
-
-            while room.get(me) is outgoing:
-                while not outgoing.empty():
-                    conn.sendall(outgoing.get())
-
-                if not (
-                    conn.pending()
-                    or select.select([conn], [], [], 0.01)[0]
-                ):
-                    continue
-
-                data = conn.recv(65536)
-
-                if not data:
-                    break
-
-                buffer += data
-
-                if len(buffer) > 200_000:
-                    break
-
-                while b"\n" in buffer:
-                    line, _, rest = buffer.partition(b"\n")
-                    buffer = bytearray(rest)
-
-                    frame = json.dumps({
-                        "user": me,
-                        "packet": json.loads(line)
-                    }).encode()
-
-                    with lock:
-                        others = [
-                            q
-                            for u, q in room.items()
-                            if u != me
-                        ]
-
-                        for other in others:
-                            if not other.full():
-                                other.put(frame + b"\n")
-
-        finally:
-            with lock:
-                if room.get(me) is outgoing:
-                    del room[me]
-
-
-class Server(socketserver.ThreadingTCPServer):
-
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(self, address=("0.0.0.0", 7878)):
-        secure.make_certificate(CERT, KEY)
-
-        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.tls.load_cert_chain(CERT, KEY)
-
-        self.fingerprint = hashlib.sha256(
-            ssl.PEM_cert_to_DER_cert(CERT.read_text())
-        ).hexdigest()
-
-        super().__init__(address, Handler)
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "7878"))
-
-    with Server(("0.0.0.0", port)) as server:
-        print(f"AVG Chat Debug 5 running on port {port}")
-        server.serve_forever()
+def protect(data, undo=False):
+    """Lock or unlock bytes with your Windows account (DPAPI)."""
+    crypt32 = ctypes.windll.crypt32
+    buffer = ctypes.create_string_buffer(data, len(data))
+    source = _Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    result = _Blob()
+    function = crypt32.CryptUnprotectData if undo else crypt32.CryptProtectData
+    if not function(ctypes.byref(source), None, None, None, None, 0, ctypes.byref(result)):
+        raise OSError("Windows could not protect the saved login.")
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free(result.data)
